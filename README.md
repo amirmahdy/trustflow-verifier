@@ -9,6 +9,7 @@ Small HTTP service that:
 
 - `GET /verify?image=<image@sha256:...>`
 - `GET /vulns?namespace=<ns>&kind=<Kind>&name=<Name>`
+- `GET /vulns/details?namespace=<ns>&kind=<Kind>&name=<Name>&severity=<CRITICAL|HIGH|MEDIUM|LOW|UNKNOWN>`
 - `GET /healthz`
 
 ## Build

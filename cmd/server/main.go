@@ -12,10 +12,10 @@ import (
 	"strings"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -44,6 +44,30 @@ type vulnResponse struct {
 	Pass        bool        `json:"pass"`
 	Summary     vulnSummary `json:"summary"`
 	Errors      []string    `json:"errors,omitempty"`
+}
+
+type vulnDetail struct {
+	ID               string   `json:"id,omitempty"`
+	Package          string   `json:"package,omitempty"`
+	InstalledVersion string   `json:"installedVersion,omitempty"`
+	FixedVersion     string   `json:"fixedVersion,omitempty"`
+	Severity         string   `json:"severity,omitempty"`
+	Title            string   `json:"title,omitempty"`
+	Description      string   `json:"description,omitempty"`
+	PrimaryLink      string   `json:"primaryLink,omitempty"`
+	Links            []string `json:"links,omitempty"`
+	ReportName       string   `json:"reportName,omitempty"`
+	Artifact         string   `json:"artifact,omitempty"`
+}
+
+type vulnDetailsResponse struct {
+	Namespace   string       `json:"namespace"`
+	Kind        string       `json:"kind"`
+	Name        string       `json:"name"`
+	Severity    string       `json:"severity,omitempty"`
+	ReportCount int          `json:"reportCount"`
+	Items       []vulnDetail `json:"items"`
+	Errors      []string     `json:"errors,omitempty"`
 }
 
 type server struct {
@@ -79,6 +103,7 @@ func main() {
 	})
 	mux.HandleFunc("/verify", srv.handleVerify)
 	mux.HandleFunc("/vulns", srv.handleVulns)
+	mux.HandleFunc("/vulns/details", srv.handleVulnDetails)
 
 	addr := ":8080"
 	if raw := os.Getenv("PORT"); raw != "" {
@@ -149,35 +174,38 @@ func (s *server) handleVulns(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	gvr := schema.GroupVersionResource{
-		Group:    "aquasecurity.github.io",
-		Version:  "v1alpha1",
-		Resource: "vulnerabilityreports",
-	}
+	summary := vulnSummary{}
+	reportCount := 0
 
-	list, err := s.dyn.Resource(gvr).Namespace(namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: selector,
-	})
+	list, err := s.listVulnReports(ctx, namespace, selector)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	reportCount += addReportSummary(&summary, list.Items)
 
-	summary := vulnSummary{}
-	for _, item := range list.Items {
-		itemSummary, ok := readSummary(item)
-		if !ok {
-			continue
+	if reportCount == 0 && strings.EqualFold(kind, "Deployment") {
+		replicaSets, err := s.findReplicaSetsForDeployment(ctx, namespace, name)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
 		}
-		summary.Critical += itemSummary.Critical
-		summary.High += itemSummary.High
-		summary.Medium += itemSummary.Medium
-		summary.Low += itemSummary.Low
-		summary.Unknown += itemSummary.Unknown
+		for _, replicaSet := range replicaSets {
+			rsSelector := labels.Set{
+				"trivy-operator.resource.kind":      "ReplicaSet",
+				"trivy-operator.resource.name":      replicaSet,
+				"trivy-operator.resource.namespace": namespace,
+			}.String()
+			rsList, err := s.listVulnReports(ctx, namespace, rsSelector)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err)
+				return
+			}
+			reportCount += addReportSummary(&summary, rsList.Items)
+		}
 	}
 
-	pass := list != nil &&
-		len(list.Items) > 0 &&
+	pass := reportCount > 0 &&
 		summary.Critical == 0 &&
 		summary.High == 0 &&
 		summary.Medium == 0 &&
@@ -188,10 +216,145 @@ func (s *server) handleVulns(w http.ResponseWriter, r *http.Request) {
 		Namespace:   namespace,
 		Kind:        kind,
 		Name:        name,
-		ReportCount: len(list.Items),
+		ReportCount: reportCount,
 		Pass:        pass,
 		Summary:     summary,
 	})
+}
+
+func (s *server) handleVulnDetails(w http.ResponseWriter, r *http.Request) {
+	if s.dyn == nil {
+		writeError(w, http.StatusServiceUnavailable, errors.New("kubernetes client unavailable"))
+		return
+	}
+
+	namespace := r.URL.Query().Get("namespace")
+	kind := r.URL.Query().Get("kind")
+	name := r.URL.Query().Get("name")
+	severity := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("severity")))
+
+	if namespace == "" || kind == "" || name == "" {
+		writeError(w, http.StatusBadRequest, errors.New("namespace, kind, and name are required"))
+		return
+	}
+
+	selector := labels.Set{
+		"trivy-operator.resource.kind":      kind,
+		"trivy-operator.resource.name":      name,
+		"trivy-operator.resource.namespace": namespace,
+	}.String()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	reportCount := 0
+	details := []vulnDetail{}
+
+	list, err := s.listVulnReports(ctx, namespace, selector)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	reportCount += len(list.Items)
+	details = append(details, readReportDetails(list.Items, severity)...)
+
+	if reportCount == 0 && strings.EqualFold(kind, "Deployment") {
+		replicaSets, err := s.findReplicaSetsForDeployment(ctx, namespace, name)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		for _, replicaSet := range replicaSets {
+			rsSelector := labels.Set{
+				"trivy-operator.resource.kind":      "ReplicaSet",
+				"trivy-operator.resource.name":      replicaSet,
+				"trivy-operator.resource.namespace": namespace,
+			}.String()
+			rsList, err := s.listVulnReports(ctx, namespace, rsSelector)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err)
+				return
+			}
+			reportCount += len(rsList.Items)
+			details = append(details, readReportDetails(rsList.Items, severity)...)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, vulnDetailsResponse{
+		Namespace:   namespace,
+		Kind:        kind,
+		Name:        name,
+		Severity:    severity,
+		ReportCount: reportCount,
+		Items:       details,
+	})
+}
+
+func (s *server) listVulnReports(ctx context.Context, namespace, selector string) (*unstructured.UnstructuredList, error) {
+	gvr := schema.GroupVersionResource{
+		Group:    "aquasecurity.github.io",
+		Version:  "v1alpha1",
+		Resource: "vulnerabilityreports",
+	}
+	return s.dyn.Resource(gvr).Namespace(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: selector,
+	})
+}
+
+func (s *server) findReplicaSetsForDeployment(ctx context.Context, namespace, deploymentName string) ([]string, error) {
+	gvr := schema.GroupVersionResource{
+		Group:    "apps",
+		Version:  "v1",
+		Resource: "replicasets",
+	}
+	list, err := s.dyn.Resource(gvr).Namespace(namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+
+	var matches []string
+	for _, item := range list.Items {
+		owners, found, err := unstructured.NestedSlice(item.Object, "metadata", "ownerReferences")
+		if err != nil || !found {
+			continue
+		}
+		for _, owner := range owners {
+			ref, ok := owner.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if ref["kind"] == "Deployment" && ref["name"] == deploymentName {
+				matches = append(matches, item.GetName())
+				break
+			}
+		}
+	}
+	return matches, nil
+}
+
+func readReportDetails(items []unstructured.Unstructured, severity string) []vulnDetail {
+	details := []vulnDetail{}
+	for _, item := range items {
+		details = append(details, readVulnDetails(item, severity)...)
+	}
+	return details
+}
+
+func addReportSummary(total *vulnSummary, items []unstructured.Unstructured) int {
+	count := 0
+	for _, item := range items {
+		itemSummary, ok := readSummary(item)
+		if !ok {
+			continue
+		}
+		total.Critical += itemSummary.Critical
+		total.High += itemSummary.High
+		total.Medium += itemSummary.Medium
+		total.Low += itemSummary.Low
+		total.Unknown += itemSummary.Unknown
+		count++
+	}
+	return count
 }
 
 func runCosign(ctx context.Context, issuer, identity, subcommand string, extra []string, image string) (bool, error) {
@@ -229,6 +392,45 @@ func readSummary(item unstructured.Unstructured) (vulnSummary, bool) {
 	}, true
 }
 
+func readVulnDetails(item unstructured.Unstructured, severity string) []vulnDetail {
+	vulnerabilities, found, err := unstructured.NestedSlice(item.Object, "report", "vulnerabilities")
+	if err != nil || !found {
+		return nil
+	}
+
+	artifact := readArtifact(item)
+	reportName := item.GetName()
+	details := make([]vulnDetail, 0, len(vulnerabilities))
+
+	for _, entry := range vulnerabilities {
+		fields, ok := entry.(map[string]interface{})
+		if !ok {
+			continue
+		}
+
+		itemSeverity := strings.ToUpper(readString(fields, "severity"))
+		if severity != "" && itemSeverity != severity {
+			continue
+		}
+
+		details = append(details, vulnDetail{
+			ID:               readString(fields, "vulnerabilityID", "vulnerabilityId", "id"),
+			Package:          readString(fields, "pkgName", "packageName", "package", "pkg"),
+			InstalledVersion: readString(fields, "installedVersion", "installed", "version"),
+			FixedVersion:     readString(fields, "fixedVersion", "fixed"),
+			Severity:         itemSeverity,
+			Title:            readString(fields, "title", "name"),
+			Description:      readString(fields, "description"),
+			PrimaryLink:      readString(fields, "primaryLink", "primaryUrl", "primaryURL"),
+			Links:            readStringSlice(fields, "links", "references"),
+			ReportName:       reportName,
+			Artifact:         artifact,
+		})
+	}
+
+	return details
+}
+
 func readCount(summary map[string]interface{}, keys ...string) int {
 	for _, key := range keys {
 		if value, ok := summary[key]; ok {
@@ -247,6 +449,89 @@ func readCount(summary map[string]interface{}, keys ...string) int {
 		}
 	}
 	return 0
+}
+
+func readArtifact(item unstructured.Unstructured) string {
+	artifact, found, err := unstructured.NestedMap(item.Object, "report", "artifact")
+	if err != nil || !found {
+		return ""
+	}
+
+	repo := readString(artifact, "repository", "name", "artifactName")
+	tag := readString(artifact, "tag")
+	digest := readString(artifact, "digest")
+
+	label := repo
+	if label == "" {
+		label = readString(artifact, "image", "ref")
+	}
+
+	if tag != "" {
+		if label == "" {
+			label = tag
+		} else {
+			label = fmt.Sprintf("%s:%s", label, tag)
+		}
+	}
+	if digest != "" {
+		if label == "" {
+			label = digest
+		} else {
+			label = fmt.Sprintf("%s@%s", label, digest)
+		}
+	}
+	return label
+}
+
+func readString(values map[string]interface{}, keys ...string) string {
+	for _, key := range keys {
+		value, ok := values[key]
+		if !ok {
+			continue
+		}
+		switch typed := value.(type) {
+		case string:
+			return typed
+		case []byte:
+			return string(typed)
+		case fmt.Stringer:
+			return typed.String()
+		}
+	}
+	return ""
+}
+
+func readStringSlice(values map[string]interface{}, keys ...string) []string {
+	for _, key := range keys {
+		value, ok := values[key]
+		if !ok {
+			continue
+		}
+		switch typed := value.(type) {
+		case []string:
+			return typed
+		case []interface{}:
+			out := make([]string, 0, len(typed))
+			for _, entry := range typed {
+				switch v := entry.(type) {
+				case string:
+					out = append(out, v)
+				case []byte:
+					out = append(out, string(v))
+				case fmt.Stringer:
+					out = append(out, v.String())
+				case map[string]interface{}:
+					if link := readString(v, "url", "link"); link != "" {
+						out = append(out, link)
+					}
+				}
+			}
+			return out
+		case string:
+			return []string{typed}
+		}
+	}
+	return nil
 }
 
 func buildDynamicClient() (dynamic.Interface, error) {
